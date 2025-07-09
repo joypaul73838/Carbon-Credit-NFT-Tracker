@@ -34,6 +34,15 @@
     retirement-reason: (string-ascii 100)
 })
 
+(define-map marketplace-listings uint {
+    seller: principal,
+    price: uint,
+    listed-at: uint,
+    active: bool
+})
+
+(define-data-var marketplace-fee uint u250)
+
 (define-constant ERR-OWNER-ONLY (err u100))
 (define-constant ERR-NOT-TOKEN-OWNER (err u101))
 (define-constant ERR-TOKEN-NOT-FOUND (err u102))
@@ -42,6 +51,10 @@
 (define-constant ERR-INVALID-DATE (err u105))
 (define-constant ERR-PROJECT-EXISTS (err u106))
 (define-constant ERR-PROJECT-NOT-VERIFIED (err u107))
+(define-constant ERR-NOT-LISTED (err u108))
+(define-constant ERR-ALREADY-LISTED (err u109))
+(define-constant ERR-INSUFFICIENT-FUNDS (err u110))
+(define-constant ERR-INVALID-PRICE (err u111))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -75,11 +88,27 @@
     (is-some (map-get? retired-credits token-id))
 )
 
+(define-read-only (get-marketplace-listing (token-id uint))
+    (map-get? marketplace-listings token-id)
+)
+
+(define-read-only (get-marketplace-fee)
+    (ok (var-get marketplace-fee))
+)
+
+(define-read-only (is-token-listed (token-id uint))
+    (match (map-get? marketplace-listings token-id)
+        listing (get active listing)
+        false
+    )
+)
+
 (define-public (transfer (token-id uint) (sender principal) (recipient principal))
     (begin
         (asserts! (is-eq tx-sender sender) ERR-NOT-TOKEN-OWNER)
         (asserts! (is-some (nft-get-owner? carbon-credit token-id)) ERR-TOKEN-NOT-FOUND)
         (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
+        (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
         (try! (nft-transfer? carbon-credit token-id sender recipient))
         (update-user-credits-on-transfer sender recipient)
         (ok true)
@@ -185,6 +214,72 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-OWNER-ONLY)
         (var-set contract-owner new-owner)
+        (ok true)
+    )
+)
+
+(define-public (list-carbon-credit (token-id uint) (price uint))
+    (let
+        (
+            (token-owner (unwrap! (nft-get-owner? carbon-credit token-id) ERR-TOKEN-NOT-FOUND))
+        )
+        (asserts! (is-eq tx-sender token-owner) ERR-NOT-TOKEN-OWNER)
+        (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
+        (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
+        (asserts! (> price u0) ERR-INVALID-PRICE)
+        
+        (map-set marketplace-listings token-id {
+            seller: tx-sender,
+            price: price,
+            listed-at: stacks-block-height,
+            active: true
+        })
+        (ok true)
+    )
+)
+
+(define-public (unlist-carbon-credit (token-id uint))
+    (let
+        (
+            (listing (unwrap! (map-get? marketplace-listings token-id) ERR-NOT-LISTED))
+        )
+        (asserts! (is-eq tx-sender (get seller listing)) ERR-NOT-TOKEN-OWNER)
+        (asserts! (get active listing) ERR-NOT-LISTED)
+        
+        (map-set marketplace-listings token-id (merge listing {active: false}))
+        (ok true)
+    )
+)
+
+(define-public (buy-carbon-credit (token-id uint))
+    (let
+        (
+            (listing (unwrap! (map-get? marketplace-listings token-id) ERR-NOT-LISTED))
+            (seller (get seller listing))
+            (price (get price listing))
+            (fee (/ (* price (var-get marketplace-fee)) u10000))
+            (seller-amount (- price fee))
+            (owner (var-get contract-owner))
+        )
+        (asserts! (get active listing) ERR-NOT-LISTED)
+        (asserts! (not (is-eq tx-sender seller)) ERR-NOT-TOKEN-OWNER)
+        (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
+        
+        (try! (stx-transfer? seller-amount tx-sender seller))
+        (try! (stx-transfer? fee tx-sender owner))
+        (try! (nft-transfer? carbon-credit token-id seller tx-sender))
+        
+        (map-set marketplace-listings token-id (merge listing {active: false}))
+        (update-user-credits-on-transfer seller tx-sender)
+        (ok true)
+    )
+)
+
+(define-public (update-marketplace-fee (new-fee uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-OWNER-ONLY)
+        (asserts! (<= new-fee u1000) ERR-INVALID-AMOUNT)
+        (var-set marketplace-fee new-fee)
         (ok true)
     )
 )
