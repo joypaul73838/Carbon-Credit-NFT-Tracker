@@ -43,6 +43,20 @@
 
 (define-data-var marketplace-fee uint u250)
 
+(define-map staking-pools uint {
+    token-id: uint,
+    staker: principal,
+    staked-at: uint,
+    stake-duration: uint,
+    reward-rate: uint,
+    active: bool
+})
+
+(define-map token-stakes uint uint)
+
+(define-data-var next-stake-id uint u1)
+(define-data-var base-reward-rate uint u500)
+
 (define-constant ERR-OWNER-ONLY (err u100))
 (define-constant ERR-NOT-TOKEN-OWNER (err u101))
 (define-constant ERR-TOKEN-NOT-FOUND (err u102))
@@ -55,6 +69,10 @@
 (define-constant ERR-ALREADY-LISTED (err u109))
 (define-constant ERR-INSUFFICIENT-FUNDS (err u110))
 (define-constant ERR-INVALID-PRICE (err u111))
+(define-constant ERR-TOKEN-STAKED (err u112))
+(define-constant ERR-NOT-STAKED (err u113))
+(define-constant ERR-STAKE-NOT-MATURE (err u114))
+(define-constant ERR-INVALID-DURATION (err u115))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -103,12 +121,41 @@
     )
 )
 
+(define-read-only (get-staking-info (stake-id uint))
+    (map-get? staking-pools stake-id)
+)
+
+(define-read-only (get-base-reward-rate)
+    (ok (var-get base-reward-rate))
+)
+
+(define-read-only (is-token-staked (token-id uint))
+    (is-some (map-get? token-stakes token-id))
+)
+
+(define-read-only (calculate-rewards (stake-id uint))
+    (match (map-get? staking-pools stake-id)
+        stake-info
+            (let
+                (
+                    (time-staked (- stacks-block-height (get staked-at stake-info)))
+                    (token-data (unwrap! (map-get? token-metadata (get token-id stake-info)) (err u0)))
+                    (co2-multiplier (get co2-amount token-data))
+                    (base-reward (/ (* time-staked (get reward-rate stake-info)) u52560))
+                )
+                (ok (* base-reward co2-multiplier))
+            )
+        (err u0)
+    )
+)
+
 (define-public (transfer (token-id uint) (sender principal) (recipient principal))
     (begin
         (asserts! (is-eq tx-sender sender) ERR-NOT-TOKEN-OWNER)
         (asserts! (is-some (nft-get-owner? carbon-credit token-id)) ERR-TOKEN-NOT-FOUND)
         (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
         (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
+        (asserts! (not (is-token-staked token-id)) ERR-TOKEN-STAKED)
         (try! (nft-transfer? carbon-credit token-id sender recipient))
         (update-user-credits-on-transfer sender recipient)
         (ok true)
@@ -344,4 +391,78 @@
 
 (define-private (zip-helper (a principal) (b uint))
     {recipient: a, amount: b}
+)
+
+(define-public (stake-carbon-credit (token-id uint) (duration uint))
+    (let
+        (
+            (token-owner (unwrap! (nft-get-owner? carbon-credit token-id) ERR-TOKEN-NOT-FOUND))
+            (stake-id (var-get next-stake-id))
+            (reward-rate (+ (var-get base-reward-rate) (/ duration u10)))
+        )
+        (asserts! (is-eq tx-sender token-owner) ERR-NOT-TOKEN-OWNER)
+        (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
+        (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
+        (asserts! (not (is-token-staked token-id)) ERR-TOKEN-STAKED)
+        (asserts! (>= duration u1440) ERR-INVALID-DURATION)
+        
+        (map-set staking-pools stake-id {
+            token-id: token-id,
+            staker: tx-sender,
+            staked-at: stacks-block-height,
+            stake-duration: duration,
+            reward-rate: reward-rate,
+            active: true
+        })
+        
+        (map-set token-stakes token-id stake-id)
+        (var-set next-stake-id (+ stake-id u1))
+        (ok stake-id)
+    )
+)
+
+(define-public (unstake-carbon-credit (stake-id uint))
+    (let
+        (
+            (stake-info (unwrap! (map-get? staking-pools stake-id) ERR-NOT-STAKED))
+            (token-id (get token-id stake-info))
+            (staker (get staker stake-info))
+            (staked-at (get staked-at stake-info))
+            (duration (get stake-duration stake-info))
+            (maturity-block (+ staked-at duration))
+        )
+        (asserts! (is-eq tx-sender staker) ERR-NOT-TOKEN-OWNER)
+        (asserts! (get active stake-info) ERR-NOT-STAKED)
+        (asserts! (>= stacks-block-height maturity-block) ERR-STAKE-NOT-MATURE)
+        
+        (map-set staking-pools stake-id (merge stake-info {active: false}))
+        (map-delete token-stakes token-id)
+        (ok true)
+    )
+)
+
+(define-public (claim-staking-rewards (stake-id uint))
+    (let
+        (
+            (stake-info (unwrap! (map-get? staking-pools stake-id) ERR-NOT-STAKED))
+            (staker (get staker stake-info))
+            (rewards (unwrap! (calculate-rewards stake-id) ERR-NOT-STAKED))
+            (owner (var-get contract-owner))
+        )
+        (asserts! (is-eq tx-sender staker) ERR-NOT-TOKEN-OWNER)
+        (asserts! (get active stake-info) ERR-NOT-STAKED)
+        (asserts! (> rewards u0) ERR-INVALID-AMOUNT)
+        
+        (try! (stx-transfer? rewards owner tx-sender))
+        (ok rewards)
+    )
+)
+
+(define-public (update-base-reward-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-OWNER-ONLY)
+        (asserts! (<= new-rate u2000) ERR-INVALID-AMOUNT)
+        (var-set base-reward-rate new-rate)
+        (ok true)
+    )
 )
