@@ -54,6 +54,21 @@
 
 (define-map token-stakes uint uint)
 
+(define-map fractional-credits uint {
+    original-token-id: uint,
+    fraction-amount: uint,
+    total-fractions: uint,
+    created-at: uint
+})
+
+(define-map token-fractions uint {
+    is-fractionalized: bool,
+    total-fractions: uint,
+    fractions-issued: uint
+})
+
+(define-map fraction-ownership {token-id: uint, owner: principal} uint)
+
 (define-data-var next-stake-id uint u1)
 (define-data-var base-reward-rate uint u500)
 
@@ -73,6 +88,10 @@
 (define-constant ERR-NOT-STAKED (err u113))
 (define-constant ERR-STAKE-NOT-MATURE (err u114))
 (define-constant ERR-INVALID-DURATION (err u115))
+(define-constant ERR-ALREADY-FRACTIONALIZED (err u116))
+(define-constant ERR-NOT-FRACTIONALIZED (err u117))
+(define-constant ERR-INSUFFICIENT-FRACTIONS (err u118))
+(define-constant ERR-INVALID-FRACTION-COUNT (err u119))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -133,6 +152,21 @@
     (is-some (map-get? token-stakes token-id))
 )
 
+(define-read-only (get-fraction-info (token-id uint))
+    (map-get? token-fractions token-id)
+)
+
+(define-read-only (get-fraction-ownership (token-id uint) (owner principal))
+    (default-to u0 (map-get? fraction-ownership {token-id: token-id, owner: owner}))
+)
+
+(define-read-only (is-token-fractionalized (token-id uint))
+    (match (map-get? token-fractions token-id)
+        fraction-info (get is-fractionalized fraction-info)
+        false
+    )
+)
+
 (define-read-only (calculate-rewards (stake-id uint))
     (match (map-get? staking-pools stake-id)
         stake-info
@@ -156,6 +190,7 @@
         (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
         (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
         (asserts! (not (is-token-staked token-id)) ERR-TOKEN-STAKED)
+        (asserts! (not (is-token-fractionalized token-id)) ERR-ALREADY-FRACTIONALIZED)
         (try! (nft-transfer? carbon-credit token-id sender recipient))
         (update-user-credits-on-transfer sender recipient)
         (ok true)
@@ -463,6 +498,69 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-OWNER-ONLY)
         (asserts! (<= new-rate u2000) ERR-INVALID-AMOUNT)
         (var-set base-reward-rate new-rate)
+        (ok true)
+    )
+)
+
+(define-public (fractionalize-carbon-credit (token-id uint) (fraction-count uint))
+    (let
+        (
+            (token-owner (unwrap! (nft-get-owner? carbon-credit token-id) ERR-TOKEN-NOT-FOUND))
+            (token-data (unwrap! (map-get? token-metadata token-id) ERR-TOKEN-NOT-FOUND))
+            (co2-amount (get co2-amount token-data))
+        )
+        (asserts! (is-eq tx-sender token-owner) ERR-NOT-TOKEN-OWNER)
+        (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
+        (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
+        (asserts! (not (is-token-staked token-id)) ERR-TOKEN-STAKED)
+        (asserts! (not (is-token-fractionalized token-id)) ERR-ALREADY-FRACTIONALIZED)
+        (asserts! (and (>= fraction-count u2) (<= fraction-count u1000)) ERR-INVALID-FRACTION-COUNT)
+        (asserts! (>= co2-amount fraction-count) ERR-INVALID-AMOUNT)
+        
+        (map-set token-fractions token-id {
+            is-fractionalized: true,
+            total-fractions: fraction-count,
+            fractions-issued: fraction-count
+        })
+        
+        (map-set fraction-ownership {token-id: token-id, owner: tx-sender} fraction-count)
+        (ok true)
+    )
+)
+
+(define-public (transfer-fractions (token-id uint) (recipient principal) (amount uint))
+    (let
+        (
+            (sender-balance (get-fraction-ownership token-id tx-sender))
+            (recipient-balance (get-fraction-ownership token-id recipient))
+        )
+        (asserts! (is-token-fractionalized token-id) ERR-NOT-FRACTIONALIZED)
+        (asserts! (>= sender-balance amount) ERR-INSUFFICIENT-FRACTIONS)
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        
+        (map-set fraction-ownership {token-id: token-id, owner: tx-sender} (- sender-balance amount))
+        (map-set fraction-ownership {token-id: token-id, owner: recipient} (+ recipient-balance amount))
+        (ok true)
+    )
+)
+
+(define-public (defragment-carbon-credit (token-id uint))
+    (let
+        (
+            (fraction-info (unwrap! (map-get? token-fractions token-id) ERR-NOT-FRACTIONALIZED))
+            (total-fractions (get total-fractions fraction-info))
+            (owner-balance (get-fraction-ownership token-id tx-sender))
+        )
+        (asserts! (is-token-fractionalized token-id) ERR-NOT-FRACTIONALIZED)
+        (asserts! (is-eq owner-balance total-fractions) ERR-INSUFFICIENT-FRACTIONS)
+        
+        (map-set token-fractions token-id {
+            is-fractionalized: false,
+            total-fractions: u0,
+            fractions-issued: u0
+        })
+        
+        (map-delete fraction-ownership {token-id: token-id, owner: tx-sender})
         (ok true)
     )
 )
