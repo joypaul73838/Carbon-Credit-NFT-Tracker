@@ -69,6 +69,19 @@
 
 (define-map fraction-ownership {token-id: uint, owner: principal} uint)
 
+(define-map lease-agreements uint {
+    token-id: uint,
+    lessor: principal,
+    lessee: principal,
+    lease-start: uint,
+    lease-duration: uint,
+    lease-price: uint,
+    active: bool
+})
+
+(define-map token-leases uint uint)
+
+(define-data-var next-lease-id uint u1)
 (define-data-var next-stake-id uint u1)
 (define-data-var base-reward-rate uint u500)
 
@@ -92,6 +105,10 @@
 (define-constant ERR-NOT-FRACTIONALIZED (err u117))
 (define-constant ERR-INSUFFICIENT-FRACTIONS (err u118))
 (define-constant ERR-INVALID-FRACTION-COUNT (err u119))
+(define-constant ERR-TOKEN-LEASED (err u120))
+(define-constant ERR-NOT-LEASED (err u121))
+(define-constant ERR-LEASE-ACTIVE (err u122))
+(define-constant ERR-NOT-LESSEE (err u123))
 
 (define-read-only (get-last-token-id)
     (ok (var-get last-token-id))
@@ -167,6 +184,21 @@
     )
 )
 
+(define-read-only (get-lease-info (lease-id uint))
+    (map-get? lease-agreements lease-id)
+)
+
+(define-read-only (is-token-leased (token-id uint))
+    (is-some (map-get? token-leases token-id))
+)
+
+(define-read-only (get-active-lease (token-id uint))
+    (match (map-get? token-leases token-id)
+        lease-id (map-get? lease-agreements lease-id)
+        none
+    )
+)
+
 (define-read-only (calculate-rewards (stake-id uint))
     (match (map-get? staking-pools stake-id)
         stake-info
@@ -191,6 +223,7 @@
         (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
         (asserts! (not (is-token-staked token-id)) ERR-TOKEN-STAKED)
         (asserts! (not (is-token-fractionalized token-id)) ERR-ALREADY-FRACTIONALIZED)
+        (asserts! (not (is-token-leased token-id)) ERR-TOKEN-LEASED)
         (try! (nft-transfer? carbon-credit token-id sender recipient))
         (update-user-credits-on-transfer sender recipient)
         (ok true)
@@ -561,6 +594,76 @@
         })
         
         (map-delete fraction-ownership {token-id: token-id, owner: tx-sender})
+        (ok true)
+    )
+)
+
+(define-public (lease-carbon-credit (token-id uint) (lessee principal) (duration uint) (price uint))
+    (let
+        (
+            (token-owner (unwrap! (nft-get-owner? carbon-credit token-id) ERR-TOKEN-NOT-FOUND))
+            (lease-id (var-get next-lease-id))
+        )
+        (asserts! (is-eq tx-sender token-owner) ERR-NOT-TOKEN-OWNER)
+        (asserts! (not (is-token-retired token-id)) ERR-ALREADY-RETIRED)
+        (asserts! (not (is-token-listed token-id)) ERR-ALREADY-LISTED)
+        (asserts! (not (is-token-staked token-id)) ERR-TOKEN-STAKED)
+        (asserts! (not (is-token-fractionalized token-id)) ERR-ALREADY-FRACTIONALIZED)
+        (asserts! (not (is-token-leased token-id)) ERR-TOKEN-LEASED)
+        (asserts! (>= duration u144) ERR-INVALID-DURATION)
+        (asserts! (> price u0) ERR-INVALID-PRICE)
+        
+        (try! (stx-transfer? price lessee tx-sender))
+        
+        (map-set lease-agreements lease-id {
+            token-id: token-id,
+            lessor: tx-sender,
+            lessee: lessee,
+            lease-start: stacks-block-height,
+            lease-duration: duration,
+            lease-price: price,
+            active: true
+        })
+        
+        (map-set token-leases token-id lease-id)
+        (var-set next-lease-id (+ lease-id u1))
+        (ok lease-id)
+    )
+)
+
+(define-public (terminate-lease (lease-id uint))
+    (let
+        (
+            (lease (unwrap! (map-get? lease-agreements lease-id) ERR-NOT-LEASED))
+            (token-id (get token-id lease))
+            (lessor (get lessor lease))
+            (lease-start (get lease-start lease))
+            (duration (get lease-duration lease))
+            (end-block (+ lease-start duration))
+        )
+        (asserts! (is-eq tx-sender lessor) ERR-NOT-TOKEN-OWNER)
+        (asserts! (get active lease) ERR-NOT-LEASED)
+        (asserts! (>= stacks-block-height end-block) ERR-LEASE-ACTIVE)
+        
+        (map-set lease-agreements lease-id (merge lease {active: false}))
+        (map-delete token-leases token-id)
+        (ok true)
+    )
+)
+
+(define-public (early-lease-termination (lease-id uint))
+    (let
+        (
+            (lease (unwrap! (map-get? lease-agreements lease-id) ERR-NOT-LEASED))
+            (token-id (get token-id lease))
+            (lessor (get lessor lease))
+            (lessee (get lessee lease))
+        )
+        (asserts! (or (is-eq tx-sender lessor) (is-eq tx-sender lessee)) ERR-NOT-TOKEN-OWNER)
+        (asserts! (get active lease) ERR-NOT-LEASED)
+        
+        (map-set lease-agreements lease-id (merge lease {active: false}))
+        (map-delete token-leases token-id)
         (ok true)
     )
 )
