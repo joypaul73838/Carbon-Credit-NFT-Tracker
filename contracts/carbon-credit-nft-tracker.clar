@@ -667,3 +667,61 @@
         (ok true)
     )
 )
+
+(define-constant ERR-NOT-AUTHORIZED-ISSUER (err u124))
+
+(define-map project-issuers {project-name: (string-ascii 50), issuer: principal} bool)
+
+(define-read-only (is-authorized-issuer (project-name (string-ascii 50)) (issuer principal))
+    (default-to false (map-get? project-issuers {project-name: project-name, issuer: issuer}))
+)
+
+(define-public (grant-project-issuer (project-name (string-ascii 50)) (issuer principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-OWNER-ONLY)
+        (map-set project-issuers {project-name: project-name, issuer: issuer} true)
+        (ok true)
+    )
+)
+
+(define-public (revoke-project-issuer (project-name (string-ascii 50)) (issuer principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-OWNER-ONLY)
+        (map-delete project-issuers {project-name: project-name, issuer: issuer})
+        (ok true)
+    )
+)
+
+(define-public (mint-carbon-credit-by-issuer 
+    (recipient principal)
+    (project-name (string-ascii 50))
+    (location (string-ascii 50))
+    (co2-amount uint)
+    (verification-standard (string-ascii 30))
+    (expiry-date uint))
+    (let
+        (
+            (token-id (+ (var-get last-token-id) u1))
+            (current-stacks-block-height stacks-block-height)
+        )
+        (asserts! (is-authorized-issuer project-name tx-sender) ERR-NOT-AUTHORIZED-ISSUER)
+        (asserts! (> co2-amount u0) ERR-INVALID-AMOUNT)
+        (asserts! (> expiry-date current-stacks-block-height) ERR-INVALID-DATE)
+        (asserts! (is-project-verified project-name) ERR-PROJECT-NOT-VERIFIED)
+        (try! (nft-mint? carbon-credit token-id recipient))
+        (map-set token-metadata token-id {
+            project-name: project-name,
+            location: location,
+            co2-amount: co2-amount,
+            verification-standard: verification-standard,
+            issue-date: current-stacks-block-height,
+            expiry-date: expiry-date,
+            issuer: tx-sender,
+            status: "active"
+        })
+        (update-project-total project-name co2-amount)
+        (update-user-credits recipient u1 u0)
+        (var-set last-token-id token-id)
+        (ok token-id)
+    )
+)
